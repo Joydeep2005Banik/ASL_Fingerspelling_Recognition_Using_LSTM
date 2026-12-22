@@ -30,16 +30,41 @@ from mediapipe.tasks.python.vision.hand_landmarker import (
 from mediapipe.tasks.python import BaseOptions
 from mediapipe.tasks.python.vision.core.vision_task_running_mode import VisionTaskRunningMode
 import torch
+import torch.nn as nn
 
-# ──────────────────── Import model class from train_model ──────────────
-from train_model import ASLLSTM
+
+# ──────────────────────────── Model (self-contained) ───────────────────
+class ASLLSTM(nn.Module):
+    """LSTM classifier for ASL fingerspelling — mirrors the Kaggle training architecture."""
+
+    def __init__(self, input_size=63, hidden1=128, hidden2=64,
+                 num_classes=36, dropout=0.3):
+        super().__init__()
+        self.lstm1 = nn.LSTM(input_size=input_size, hidden_size=hidden1, batch_first=True)
+        self.dropout1 = nn.Dropout(dropout)
+        self.lstm2 = nn.LSTM(input_size=hidden1, hidden_size=hidden2, batch_first=True)
+        self.dropout2 = nn.Dropout(dropout)
+        self.fc1 = nn.Linear(hidden2, 64)
+        self.relu = nn.ReLU()
+        self.fc2 = nn.Linear(64, num_classes)
+
+    def forward(self, x):
+        out, _ = self.lstm1(x)
+        out = self.dropout1(out)
+        out, _ = self.lstm2(out)
+        out = self.dropout2(out)
+        out = out[:, -1, :]
+        out = self.relu(self.fc1(out))
+        out = self.fc2(out)
+        return out
+
 
 # ──────────────────────────── Configuration ────────────────────────────
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_PATH = os.path.join(SCRIPT_DIR, "models", "asl_lstm_model.pth")
 HAND_MODEL_PATH = os.path.join(SCRIPT_DIR, "models", "hand_landmarker.task")
-CONFIDENCE_THRESHOLD = 0.6   # Minimum confidence to display prediction
-COMMIT_THRESHOLD = 0.7       # Minimum confidence to commit a letter
+CONFIDENCE_THRESHOLD = 0.4   # Minimum confidence to display prediction
+COMMIT_THRESHOLD = 0.55      # Minimum confidence to commit a letter
 STABILITY_FRAMES = 15        # Consecutive frames needed to commit a letter
 COOLDOWN_FRAMES = 10         # Frames to wait after committing before next commit
 SEQ_LEN = 10                 # Must match training sequence length
@@ -126,7 +151,9 @@ def draw_hand_on_frame(frame, hand_landmarks, frame_w, frame_h):
     """Draw hand landmarks and connections directly on the frame."""
     points = []
     for lm in hand_landmarks:
-        x = int(lm.x * frame_w)
+        # Mirror x-coordinate since landmarks are from the un-flipped frame
+        # but we draw on the flipped (mirror) display frame
+        x = int((1.0 - lm.x) * frame_w)
         y = int(lm.y * frame_h)
         points.append((x, y))
 
@@ -259,8 +286,6 @@ def main():
                 print("Failed to capture frame")
                 break
 
-            # Flip for mirror effect
-            frame = cv2.flip(frame, 1)
             frame_h, frame_w = frame.shape[:2]
 
             # Calculate FPS
@@ -271,10 +296,14 @@ def main():
             # Calculate timestamp for VIDEO mode
             frame_timestamp_ms += int(1000 / 30)  # Assume ~30fps
 
-            # Process with MediaPipe Tasks API
+            # Process with MediaPipe Tasks API on the ORIGINAL (un-flipped)
+            # frame so landmark coordinates match the training data orientation.
             frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_rgb)
             result = landmarker.detect_for_video(mp_image, frame_timestamp_ms)
+
+            # Now flip for mirror-style display
+            frame = cv2.flip(frame, 1)
 
             hand_detected = False
             predicted_char = None

@@ -16,7 +16,7 @@ import json
 import numpy as np
 import torch
 import torch.nn as nn
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset, DataLoader, WeightedRandomSampler
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import classification_report, confusion_matrix
 import matplotlib
@@ -59,11 +59,25 @@ class ASLSequenceDataset(Dataset):
         return len(self.labels)
 
     def __getitem__(self, idx):
-        base = self.landmarks[idx]  # (63,)
+        base = self.landmarks[idx].copy()  # (63,)
         label = self.labels[idx]
 
         # Create a sequence of seq_len frames
         if self.augment:
+            # Random scale augmentation (simulate hand distance variation)
+            scale = np.random.uniform(0.85, 1.15)
+            base = base * scale
+
+            # Random small 2D rotation (simulate natural wrist tilt)
+            angle = np.random.uniform(-15, 15) * np.pi / 180
+            cos_a, sin_a = np.cos(angle), np.sin(angle)
+            base_reshaped = base.reshape(21, 3)
+            x_rot = base_reshaped[:, 0] * cos_a - base_reshaped[:, 1] * sin_a
+            y_rot = base_reshaped[:, 0] * sin_a + base_reshaped[:, 1] * cos_a
+            base_reshaped[:, 0] = x_rot
+            base_reshaped[:, 1] = y_rot
+            base = base_reshaped.flatten()
+
             jitter = np.random.randn(self.seq_len, 63).astype(np.float32) * self.jitter_std
             sequence = np.tile(base, (self.seq_len, 1)) + jitter
         else:
@@ -228,7 +242,18 @@ def main():
     train_dataset = ASLSequenceDataset(X_train, y_train, augment=True)
     test_dataset = ASLSequenceDataset(X_test, y_test, augment=False)
 
-    train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True)
+    # Oversample minority classes so underrepresented signs (c, a, j, m, ...)
+    # are seen as often as majority classes during each epoch.
+    class_counts = np.bincount(y_train, minlength=num_classes).astype(float)
+    class_counts[class_counts == 0] = 1.0  # avoid div-by-zero
+    sample_weights = 1.0 / class_counts[y_train]
+    sampler = WeightedRandomSampler(
+        weights=torch.tensor(sample_weights, dtype=torch.double),
+        num_samples=len(y_train),
+        replacement=True,
+    )
+
+    train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, sampler=sampler)
     test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False)
 
     # ─── Initialize model ───
@@ -245,7 +270,15 @@ def main():
     print(f"Total parameters: {total_params:,}")
     print(f"Device: {DEVICE}\n")
 
-    criterion = nn.CrossEntropyLoss()
+    # Inverse-frequency class weights so the loss penalises errors on rare
+    # classes (like 'c' with 33 samples) more than on abundant ones.
+    class_counts_all = np.bincount(labels, minlength=num_classes).astype(float)
+    class_counts_all[class_counts_all == 0] = 1.0
+    weights = (1.0 / class_counts_all)
+    weights = weights / weights.sum() * num_classes  # normalise so mean = 1
+    criterion = nn.CrossEntropyLoss(
+        weight=torch.tensor(weights, dtype=torch.float32).to(DEVICE)
+    )
     optimizer = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode="min", factor=0.5, patience=5

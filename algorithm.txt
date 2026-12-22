@@ -1,0 +1,170 @@
+
+ALGORITHM
+
+
+Step 1:  Import required libraries (OpenCV, NumPy, MediaPipe).
+
+Step 2:  Load the pre-trained MediaPipe HandLandmarker model from models/hand_landmarker.task.
+
+Step 3:  Scan the asl_dataset/ directory and collect all class folders (a–z, 0–9). Sort them alphabetically.
+
+Step 4:  Create a label map that assigns a unique integer to each class(e.g., "0" → 0, "1" → 1, ..., "a" → 10, ..., "z" → 35).
+
+Step 5:  For each class folder, iterate over every image file
+         (.jpg, .jpeg, .png).
+
+Step 6:  Read each image using OpenCV and convert it from BGR to RGB colour space.
+
+Step 7:  Pass the RGB image to the MediaPipe HandLandmarker to detect hand landmarks. If no hand is detected, skip the image.
+
+Step 8:  Extract 21 hand landmarks (each with x, y, z coordinates) from the first detected hand, forming a (21, 3) array.
+
+Step 9:  Normalise the landmarks by centering on the wrist — subtract the wrist (landmark 0) position from all 21 landmarks.
+
+Step 10: Normalise the landmarks by scale — compute the maximum 2D Euclidean distance from any landmark to the wrist, and divide all coordinates by this distance.
+
+Step 11: Flatten the (21, 3) array into a 1D vector of 63 values.
+
+Step 12: Store the 63-feature vector and its corresponding integer label.
+
+Step 13: After processing all images, save the results to disk:
+           - data/landmarks.npy   (N × 63 feature matrix)
+           - data/labels.npy      (N integer labels)
+           - data/label_map.json  (class name → integer mapping)
+
+Step 14: Close the MediaPipe HandLandmarker and report statistics.
+
+Step 15: Import required libraries (PyTorch, NumPy, scikit-learn, Matplotlib).
+
+Step 16: Load the preprocessed data — landmarks.npy, labels.npy, and label_map.json from the data/ directory.
+
+Step 17: Split the data into 80% training and 20% testing sets using stratified random sampling (random seed = 42).
+
+Step 18: Create a synthetic sequence dataset for training — for each static landmark sample, generate a sequence of 10 frames by:
+           a. Apply random scale augmentation (× Uniform(0.85, 1.15)).
+           b. Apply random 2D rotation (θ ~ Uniform(-15°, +15°)).
+           c. Tile the augmented vector 10 times.
+           d. Add Gaussian jitter (σ = 0.02) to each frame.
+
+Step 19: Create a test dataset by tiling each sample 10 times without any augmentation.
+
+Step 20: Compute class weights for handling class imbalance:
+           a. Create a WeightedRandomSampler so minority classes are
+              sampled more frequently during training.
+           b. Compute inverse-frequency weights for the loss function
+              so rare classes receive higher loss penalties.
+
+Step 21: Build the LSTM model with the following architecture:
+           - LSTM Layer 1: input = 63 features, hidden = 128 units
+           - Dropout: p = 0.3
+           - LSTM Layer 2: input = 128, hidden = 64 units
+           - Dropout: p = 0.3
+           - Take only the last timestep output
+           - Fully Connected Layer: 64 → 64, with ReLU activation
+           - Output Layer: 64 → 36 (one per class)
+
+Step 22: Configure the optimiser (Adam, learning rate = 0.001) and learning rate scheduler (ReduceLROnPlateau — halve the LR if validation loss does not improve for 5 epochs).
+
+Step 23: Configure the weighted CrossEntropyLoss using the class weights computed in Step 20.
+
+Step 24: For each epoch (up to 50 maximum):
+           a. Train the model on all mini-batches — forward pass,
+              compute loss, backward pass, update weights.
+           b. Evaluate the model on the test set — compute validation
+              loss and accuracy.
+           c. Step the learning rate scheduler with the validation loss.
+
+Step 25: After each epoch, check for early stopping:
+           - If validation loss improved → save the model checkpoint
+             and reset the patience counter.
+           - If validation loss did not improve → increment patience
+             counter. If patience reaches 10 → stop training.
+
+Step 26: The saved model checkpoint contains:
+           - Model weights (state_dict)
+           - Label map and reverse label map
+           - Number of classes, sequence length, input size
+
+Step 27: Load the best saved checkpoint and run a final evaluation on the test set. Print a classification report (precision, recall, F1-score per class).
+
+Step 28: Plot and save training history curves (loss and accuracy for both training and validation) to models/training_history.png.
+
+Step 29: Import required libraries (OpenCV, NumPy, MediaPipe, PyTorch).
+
+Step 30: Load the trained LSTM model from models/asl_lstm_model.pth. Restore model weights, label mappings, and hyperparameters. Set the model to evaluation mode.
+
+Step 31: Initialise MediaPipe HandLandmarker in VIDEO mode with:
+           - num_hands = 1
+           - min_hand_detection_confidence = 0.7
+           - min_hand_presence_confidence  = 0.5
+           - min_tracking_confidence       = 0.5
+
+Step 32: Initialise state variables:
+           - landmark_buffer (sliding window, max 10 frames)
+           - accumulated_text = ""
+           - last_predicted = None
+           - stability_counter = 0
+           - cooldown_counter = 0
+
+Step 33: Open the webcam at 640 × 480 resolution.
+
+Step 34: Begin the main capture loop — for each frame:
+
+Step 35: Read a frame from the webcam. Calculate the current FPS.
+
+Step 36: Convert the frame from BGR to RGB and pass it to the MediaPipe HandLandmarker for hand detection (on the original un-flipped frame to match training data orientation).
+
+Step 37: Flip the frame horizontally for mirror-style display.
+
+Step 38: If a hand is detected:
+           a. Draw the hand skeleton (21 landmarks + connections) on the
+              flipped display frame with mirrored x-coordinates.
+           b. Extract and normalise the 21 landmarks using the same
+              method as Steps 9–11 (centre on wrist, scale, flatten).
+           c. Append the 63-feature vector to the sliding window buffer.
+
+Step 39: If the buffer contains 10 frames (full sequence):
+           a. Stack the buffer into a tensor of shape (1, 10, 63).
+           b. Run a forward pass through the LSTM model (no gradients).
+           c. Apply softmax to get a probability distribution over 36
+              classes.
+           d. Select the class with the highest probability as the
+              predicted character, along with its confidence score.
+
+Step 40: Apply the stability-based text commitment logic:
+           a. If in cooldown period → decrement cooldown counter, do
+              nothing.
+           b. If confidence ≥ 0.55 (commit threshold):
+                - If predicted character matches the last prediction →
+                  increment stability counter.
+                - If it is a different character → reset stability
+                  counter to 1 and update last_predicted.
+                - If stability counter reaches 15 → commit the
+                  character to accumulated_text, reset stability
+                  counter, and start a 10-frame cooldown.
+           c. If confidence < 0.55 → reset stability counter to 0.
+
+Step 41: If no hand is detected → reset stability counter to 0.
+
+Step 42: Draw the UI overlay on the display frame:
+           - Semi-transparent bottom panel showing:
+               • Current predicted sign and confidence bar
+               • Accumulated text with a blinking cursor
+               • Keyboard controls help line
+           - Top-left: hand detection indicator (green/orange dot)
+           - Top-right: FPS counter
+
+Step 43: Display the frame in an OpenCV window titled
+         "ASL to Text - Live Demo".
+
+Step 44: Handle keyboard input:
+           - SPACE     → add a space to accumulated_text
+           - BACKSPACE → delete the last character
+           - C         → clear all text
+           - ESC       → exit the loop
+
+Step 45: On exit, release the webcam, close all OpenCV windows, close
+         the MediaPipe HandLandmarker, and print the final accumulated
+         text.
+
+
